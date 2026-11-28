@@ -141,3 +141,41 @@ func TestRelayChatStreamStopsImmediatelyOnBusinessError(t *testing.T) {
 		t.Fatalf("relay did not stop on business error: %s", got[0])
 	}
 }
+
+
+func TestParseStreamDirectResponsesEvents(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"Read","arguments":""}}`,
+		`data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\\\"path\\\":\\\"README.md\\\"}"}`,
+		`data: {"type":"response.output_text.delta","output_index":1,"delta":"done"}`,
+		`data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":3}}}}`,
+		"data: [DONE]",
+		"",
+	}, "\n")
+
+	var events []protocol.Event
+	if err := ParseStream(strings.NewReader(stream), func(ev protocol.Event) error {
+		events = append(events, ev)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 5 {
+		t.Fatalf("events=%d: %#v", len(events), events)
+	}
+	if events[0].Kind != protocol.EventToolDelta || events[0].ToolID != "call_1" || events[0].ToolName != "Read" {
+		t.Fatalf("tool identity=%#v", events[0])
+	}
+	if events[1].Kind != protocol.EventToolDelta || !strings.Contains(events[1].ToolArguments, "README.md") {
+		t.Fatalf("tool args=%#v", events[1])
+	}
+	if events[2].Kind != protocol.EventTextDelta || events[2].Text != "done" {
+		t.Fatalf("text=%#v", events[2])
+	}
+	if events[3].Kind != protocol.EventUsage || events[3].Usage.TotalTokens != 12 || events[3].Usage.CachedTokens != 3 {
+		t.Fatalf("usage=%#v", events[3])
+	}
+	if events[4].Kind != protocol.EventFinish || events[4].FinishReason != "stop" {
+		t.Fatalf("finish=%#v", events[4])
+	}
+}
