@@ -601,13 +601,19 @@ func RelayChatStream(r io.Reader, publicModel string, writeData func(string) err
 			}
 			return writeChunk(map[string]any{}, reason, nil)
 		case protocol.EventError:
+			code, message := qoderErrorDetails(ev.Error, http.StatusBadGateway)
+			status := http.StatusBadGateway
+			if code == "112" {
+				status = http.StatusForbidden
+			}
+			upstreamErr := classifyUpstreamError(status, code, message)
 			b, _ := json.Marshal(map[string]any{"error": map[string]any{
-				"message": ev.Error, "type": "upstream_error", "code": "qoder_stream_error",
+				"message": upstreamErr.Message, "type": upstreamErr.Type, "code": upstreamErr.PublicCode,
 			}})
 			if err := writeData(string(b)); err != nil {
 				return err
 			}
-			return fmt.Errorf("%s", ev.Error)
+			return upstreamErr
 		}
 		return nil
 	})
