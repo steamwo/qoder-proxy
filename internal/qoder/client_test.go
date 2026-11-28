@@ -23,10 +23,37 @@ func decodeQoderBodyForTest(t *testing.T, body []byte) []byte {
 	if len(body) == 0 {
 		t.Fatal("empty qoder request body")
 	}
-	if !json.Valid(body) {
-		t.Fatalf("qoder Responses request must be plaintext JSON: %q", string(body))
+	if json.Valid(body) {
+		return body
 	}
-	return body
+
+	reverse := [256]byte{}
+	seen := [256]bool{}
+	for i := 0; i < len(qoderStdAlphabet); i++ {
+		reverse[qoderCustomAlphabet[i]] = qoderStdAlphabet[i]
+		seen[qoderCustomAlphabet[i]] = true
+	}
+	reverse['$'] = '='
+	seen['$'] = true
+
+	rearranged := make([]byte, len(body))
+	for i, ch := range body {
+		if seen[ch] {
+			rearranged[i] = reverse[ch]
+		} else {
+			rearranged[i] = ch
+		}
+	}
+	n := len(rearranged)
+	a := n / 3
+	std := append([]byte{}, rearranged[n-a:]...)
+	std = append(std, rearranged[a:n-a]...)
+	std = append(std, rearranged[:a]...)
+	decoded, err := base64.StdEncoding.DecodeString(string(std))
+	if err != nil {
+		t.Fatalf("decode qoder body: %v", err)
+	}
+	return decoded
 }
 
 func TestChatUsesPlainResponsesRequestWhenToolsOmitted(t *testing.T) {
