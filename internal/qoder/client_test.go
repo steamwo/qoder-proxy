@@ -145,7 +145,7 @@ func TestChatWithQueueRetries10605AndReplaysSuccess(t *testing.T) {
 	if waited != 30*time.Second {
 		t.Fatalf("waited=%s", waited)
 	}
-	if !strings.Contains(string(got), `\\"content\\":\\"ok\\"`) {
+	if !strings.Contains(string(got), `\"content\":\"ok\"`) {
 		t.Fatalf("successful first frame not replayed: %s", got)
 	}
 }
