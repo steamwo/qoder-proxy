@@ -178,6 +178,9 @@ func qoderRawIsSnapshot(raw []byte) bool {
 }
 
 func qoderObjectIsSnapshot(obj map[string]any) bool {
+	if stringValue(obj["type"]) == "response.output_item.done" {
+		return true
+	}
 	if choices, ok := obj["choices"].([]any); ok {
 		for _, rawChoice := range choices {
 			choice, ok := rawChoice.(map[string]any)
