@@ -48,7 +48,7 @@ func trimContentImages(content any, remainingToDrop *int) (any, bool) {
 		for _, raw := range parts {
 			if *remainingToDrop > 0 {
 				if part, ok := raw.(map[string]any); ok && contentPartImageURL(part) != "" {
-					*remainingToDrop--
+					*remainingToDrop = *remainingToDrop - 1
 					changed = true
 					continue
 				}
@@ -65,7 +65,7 @@ func trimContentImages(content any, remainingToDrop *int) (any, bool) {
 		changed := false
 		for _, part := range parts {
 			if *remainingToDrop > 0 && contentPartImageURL(part) != "" {
-				*remainingToDrop--
+				*remainingToDrop = *remainingToDrop - 1
 				changed = true
 				continue
 			}
