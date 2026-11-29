@@ -13,23 +13,17 @@ import (
 	"github.com/steamwo/qoder-proxy/internal/protocol"
 )
 
-func TestChatDerivesLegacyImageURLsFromLatestUserMessage(t *testing.T) {
+func TestChatKeepsImagesInsideResponsesInput(t *testing.T) {
 	var body map[string]any
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		encoded, err := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		plain := decodeQoderBodyForTest(t, encoded)
-		if err := json.Unmarshal(plain, &body); err != nil {
+		if err := json.Unmarshal(decodeQoderBodyForTest(t, raw), &body); err != nil {
 			t.Fatal(err)
 		}
-		return &http.Response{
-			StatusCode: 200,
-			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-			Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
-			Request:    r,
-		}, nil
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")), Request: r}, nil
 	})}
 	c := NewClient(hc, credential.Credential{Token: "token", UserID: "u1", MachineID: "m1"})
 	images := []string{"data:image/png;base64,YWJj", "https://example.com/cat.jpg"}
@@ -42,71 +36,37 @@ func TestChatDerivesLegacyImageURLsFromLatestUserMessage(t *testing.T) {
 		},
 	}}
 	resp, err := c.Chat(context.Background(), protocol.Request{
-		PublicModel:    "Vision Model",
-		ModelID:        "vision-id",
-		ModelConfig:    map[string]any{"key": "vision-id", "max_output_tokens": 1024, "is_vl": true},
-		SourceProtocol: "openai_responses",
-		Messages:       messages,
-		LastUserText:   "describe",
+		PublicModel: "Vision Model", ModelID: "vision-id",
+		ModelConfig: map[string]any{"key": "vision-id", "max_output_tokens": 1024, "is_vl": true},
+		SourceProtocol: "openai_responses", Messages: messages, LastUserText: "describe",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
 
-	assertImageArray := func(name string, raw any) {
-		t.Helper()
-		arr, ok := raw.([]any)
-		if !ok || len(arr) != len(images) {
-			t.Fatalf("%s=%#v", name, raw)
-		}
-		for i, want := range images {
-			if arr[i] != want {
-				t.Fatalf("%s[%d]=%#v want %q", name, i, arr[i], want)
-			}
-		}
+	if _, exists := body["image_urls"]; exists {
+		t.Fatalf("legacy image_urls leaked into Responses payload: %#v", body["image_urls"])
 	}
-	assertImageArray("image_urls", body["image_urls"])
-	chatContext, ok := body["chat_context"].(map[string]any)
-	if !ok {
-		t.Fatalf("chat_context=%#v", body["chat_context"])
-	}
-	if chatContext["imageUrls"] != nil {
-		t.Fatalf("chat_context.imageUrls=%#v, want nil to avoid a third image copy", chatContext["imageUrls"])
-	}
-	extra := chatContext["extra"].(map[string]any)
-	modelConfig := extra["modelConfig"].(map[string]any)
-	if modelConfig["is_vl"] != true {
-		t.Fatalf("chat_context modelConfig=%#v", modelConfig)
-	}
-
-	gotMessages, ok := body["messages"].([]any)
-	if !ok || len(gotMessages) != 1 {
-		t.Fatalf("messages=%#v", body["messages"])
-	}
-	user := gotMessages[0].(map[string]any)
-	content, ok := user["content"].([]any)
-	if !ok || len(content) != 3 {
-		t.Fatalf("user content=%#v", user["content"])
+	input := body["input"].([]any)
+	user := input[0].(map[string]any)
+	parts := user["content"].([]any)
+	if len(parts) != 3 {
+		t.Fatalf("content=%#v", parts)
 	}
 	for i, want := range images {
-		part := content[i+1].(map[string]any)
-		imageURL := part["image_url"].(map[string]any)
-		if imageURL["url"] != want {
-			t.Fatalf("image part[%d] url=%#v want %q", i, imageURL["url"], want)
+		part := parts[i+1].(map[string]any)
+		if part["type"] != "input_image" || part["image_url"] != want {
+			t.Fatalf("image part[%d]=%#v want %q", i, part, want)
 		}
 	}
 }
 
-func TestChatDoesNotPromoteHistoricalImageToLatestUser(t *testing.T) {
+func TestChatKeepsHistoricalImageInResponsesHistory(t *testing.T) {
 	var body map[string]any
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		encoded, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		plain := decodeQoderBodyForTest(t, encoded)
-		if err := json.Unmarshal(plain, &body); err != nil {
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(decodeQoderBodyForTest(t, raw), &body); err != nil {
 			t.Fatal(err)
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")), Request: r}, nil
@@ -128,28 +88,26 @@ func TestChatDoesNotPromoteHistoricalImageToLatestUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if body["image_urls"] != nil {
-		t.Fatalf("image_urls=%#v, want nil because latest user turn has no image", body["image_urls"])
+
+	input := body["input"].([]any)
+	if len(input) != 3 {
+		t.Fatalf("input=%#v", input)
 	}
-	gotMessages := body["messages"].([]any)
-	first := gotMessages[0].(map[string]any)
-	if len(contentImageURLs(first["content"])) != 1 {
+	first := input[0].(map[string]any)
+	parts := first["content"].([]any)
+	if parts[1].(map[string]any)["image_url"] != "https://example.com/old.png" {
 		t.Fatalf("historical image lost: %#v", first)
 	}
-	if gotMessages[2].(map[string]any)["content"] != "second" {
-		t.Fatalf("latest user changed: %#v", gotMessages[2])
+	if input[2].(map[string]any)["content"] != "second" {
+		t.Fatalf("latest user changed: %#v", input[2])
 	}
 }
 
-func TestChatProjectsToolResultImageWithoutRepeatingPreviousUserImage(t *testing.T) {
+func TestChatProjectsToolResultImageIntoFunctionOutput(t *testing.T) {
 	var body map[string]any
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		encoded, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		plain := decodeQoderBodyForTest(t, encoded)
-		if err := json.Unmarshal(plain, &body); err != nil {
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(decodeQoderBodyForTest(t, raw), &body); err != nil {
 			t.Fatal(err)
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")), Request: r}, nil
@@ -176,9 +134,22 @@ func TestChatProjectsToolResultImageWithoutRepeatingPreviousUserImage(t *testing
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	images, ok := body["image_urls"].([]any)
-	if !ok || len(images) != 1 || images[0] != "data:image/png;base64,dG9vbA==" {
-		t.Fatalf("active tool image projection=%#v", body["image_urls"])
+
+	input := body["input"].([]any)
+	var output map[string]any
+	for _, raw := range input {
+		item := raw.(map[string]any)
+		if item["type"] == "function_call_output" {
+			output = item
+			break
+		}
+	}
+	if output == nil || output["call_id"] != "call_1" {
+		t.Fatalf("function output=%#v", output)
+	}
+	parts := output["output"].([]any)
+	if len(parts) != 2 || parts[1].(map[string]any)["image_url"] != "data:image/png;base64,dG9vbA==" {
+		t.Fatalf("tool output parts=%#v", parts)
 	}
 }
 
@@ -190,8 +161,7 @@ func TestChatRejectsImagesForNonVisionModel(t *testing.T) {
 	})}
 	c := NewClient(hc, credential.Credential{Token: "token", UserID: "u1", MachineID: "m1"})
 	resp, err := c.Chat(context.Background(), protocol.Request{
-		PublicModel: "Text Model",
-		ModelID:     "text-id",
+		PublicModel: "Text Model", ModelID: "text-id",
 		ModelConfig: map[string]any{"key": "text-id", "is_vl": false},
 		Messages: []map[string]any{{"role": "user", "content": []any{
 			map[string]any{"type": "text", "text": "describe"},

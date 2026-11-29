@@ -18,29 +18,10 @@ import (
 func ParseStream(r io.Reader, emit func(protocol.Event) error) error {
 	stats := streamStats{}
 	output := newStreamOutputState()
-	err := readSSE(r, func(data string) error {
-		stats.Envelopes++
-		if data == "[DONE]" {
-			return nil
-		}
-		var envelope map[string]any
-		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
-			stats.MalformedEnvelopes++
-			return nil // upstream keepalive/malformed line
-		}
-		status := 200
-		if n, ok := envelope["statusCodeValue"].(float64); ok {
-			status = int(n)
-		}
-		inner, _ := envelopeBodyText(envelope)
-		if status != 200 {
-			return emit(protocol.Event{Kind: protocol.EventError, Error: firstNonEmpty(inner, fmt.Sprintf("Qoder status %d", status))})
-		}
-		if strings.TrimSpace(inner) == "" {
-			return nil
-		}
+
+	process := func(raw []byte) error {
 		stats.InnerFrames++
-		recognized, err := parseInner([]byte(inner), func(ev protocol.Event) error {
+		recognized, err := parseInner(raw, func(ev protocol.Event) error {
 			filtered, keep := output.filter(ev)
 			if !keep {
 				return nil
@@ -66,6 +47,39 @@ func ParseStream(r io.Reader, emit func(protocol.Event) error) error {
 			stats.UnknownFrames++
 		}
 		return err
+	}
+
+	err := readSSE(r, func(data string) error {
+		stats.Envelopes++
+		if data == "[DONE]" {
+			return nil
+		}
+		var envelope map[string]any
+		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
+			stats.MalformedEnvelopes++
+			return nil
+		}
+
+		// qodercli >= 1.1.92 emits Responses events directly in each SSE data
+		// frame. Keep the legacy envelope branch only as a compatibility path.
+		_, hasStatus := envelope["statusCodeValue"]
+		_, hasBody := envelope["body"]
+		if !hasStatus && !hasBody {
+			return process([]byte(data))
+		}
+
+		status := 200
+		if n, ok := envelope["statusCodeValue"].(float64); ok {
+			status = int(n)
+		}
+		inner, _ := envelopeBodyText(envelope)
+		if status != 200 {
+			return emit(protocol.Event{Kind: protocol.EventError, Error: firstNonEmpty(inner, fmt.Sprintf("Qoder status %d", status))})
+		}
+		if strings.TrimSpace(inner) == "" {
+			return nil
+		}
+		return process([]byte(inner))
 	})
 	slog.Debug("qoder stream parsed",
 		"envelopes", stats.Envelopes,
@@ -252,15 +266,54 @@ func parseInner(raw []byte, emit func(protocol.Event) error) (bool, error) {
 		return true, nil
 	}
 
-	// Be tolerant if Qoder ever starts returning Responses-style inner events.
+	// Parse qodercli >= 1.1.92 Responses SSE events.
 	if typ := stringValue(obj["type"]); typ != "" {
 		switch typ {
 		case "response.output_text.delta":
 			return true, emit(protocol.Event{Kind: protocol.EventTextDelta, Text: stringValue(obj["delta"]), Raw: append([]byte(nil), raw...)})
 		case "response.function_call_arguments.delta":
-			return true, emit(protocol.Event{Kind: protocol.EventToolDelta, ToolID: stringValue(obj["item_id"]), ToolArguments: stringValue(obj["delta"]), Raw: append([]byte(nil), raw...)})
+			return true, emit(protocol.Event{
+				Kind: protocol.EventToolDelta, ToolIndex: numberAsInt(obj["output_index"]),
+				ToolID: stringValue(obj["call_id"]), ToolArguments: stringValue(obj["delta"]),
+				Raw: append([]byte(nil), raw...),
+			})
+		case "response.output_item.added", "response.output_item.done":
+			item, _ := obj["item"].(map[string]any)
+			if stringValue(item["type"]) != "function_call" {
+				return true, nil
+			}
+			return true, emit(protocol.Event{
+				Kind: protocol.EventToolDelta, ToolIndex: numberAsInt(obj["output_index"]),
+				ToolID: firstNonEmpty(stringValue(item["call_id"]), stringValue(item["id"])),
+				ToolName: stringValue(item["name"]), ToolArguments: stringValue(item["arguments"]),
+				Raw: append([]byte(nil), raw...),
+			})
 		case "response.completed":
+			if response, ok := obj["response"].(map[string]any); ok {
+				if usage, ok := parseUsage(response); ok {
+					if err := emit(protocol.Event{Kind: protocol.EventUsage, Usage: usage, Raw: append([]byte(nil), raw...)}); err != nil {
+						return true, err
+					}
+				}
+			}
 			return true, emit(protocol.Event{Kind: protocol.EventFinish, FinishReason: "stop", Raw: append([]byte(nil), raw...)})
+		case "response.failed", "response.incomplete":
+			if response, ok := obj["response"].(map[string]any); ok {
+				if er, exists := response["error"]; exists && er != nil {
+					b, _ := json.Marshal(er)
+					return true, emit(protocol.Event{Kind: protocol.EventError, Error: string(b), Raw: append([]byte(nil), raw...)})
+				}
+			}
+			return true, emit(protocol.Event{Kind: protocol.EventError, Error: typ, Raw: append([]byte(nil), raw...)})
+		case "error":
+			if er, exists := obj["error"]; exists && er != nil {
+				b, _ := json.Marshal(er)
+				return true, emit(protocol.Event{Kind: protocol.EventError, Error: string(b), Raw: append([]byte(nil), raw...)})
+			}
+			return true, emit(protocol.Event{Kind: protocol.EventError, Error: firstNonEmpty(stringValue(obj["message"]), "Qoder Responses stream error"), Raw: append([]byte(nil), raw...)})
+		case "response.created", "response.in_progress", "response.output_text.done",
+			"response.content_part.added", "response.content_part.done":
+			return true, nil
 		}
 	}
 
@@ -480,36 +533,80 @@ func logEnvelopeShape(envelope map[string]any, inner string, hasBody bool) {
 // Full-message choices are normalized to delta form because Qoder occasionally
 // mixes non-stream and stream-shaped chunks on the same SSE connection.
 func RelayChatStream(r io.Reader, publicModel string, writeData func(string) error) error {
-	doneSent := false
-	envelopes := 0
-	innerFrames := 0
-	emptyBodies := 0
-	firstEnvelopeLogged := false
-	output := newStreamOutputState()
-	err := readSSE(r, func(data string) error {
-		envelopes++
-		if data == "[DONE]" {
-			doneSent = true
-			return writeData("[DONE]")
+	roleSent := false
+	toolSeen := false
+	finishSeen := false
+
+	writeChunk := func(delta map[string]any, finish any, usage any) error {
+		choice := map[string]any{"index": 0, "delta": delta, "finish_reason": finish}
+		chunk := map[string]any{
+			"id": "chatcmpl-qoder", "object": "chat.completion.chunk",
+			"model": publicModel, "choices": []any{choice},
 		}
-		var envelope map[string]any
-		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
-			slog.Debug("qoder relay ignored malformed envelope", "bytes", len(data))
-			return nil
+		if usage != nil {
+			chunk["usage"] = usage
 		}
-		status := 200
-		if n, ok := envelope["statusCodeValue"].(float64); ok {
-			status = int(n)
+		b, err := json.Marshal(chunk)
+		if err != nil {
+			return err
 		}
-		inner, hasBody := envelopeBodyText(envelope)
-		if !firstEnvelopeLogged {
-			firstEnvelopeLogged = true
-			logEnvelopeShape(envelope, inner, hasBody)
-		}
-		if status != 200 {
-			code, msg := qoderErrorDetails(inner, status)
-			upstreamErr := classifyUpstreamError(status, code, msg)
-			slog.Warn("qoder stream rejected", "status", status, "business_code", code, "message", msg)
+		return writeData(string(b))
+	}
+
+	err := ParseStream(r, func(ev protocol.Event) error {
+		switch ev.Kind {
+		case protocol.EventTextDelta:
+			delta := map[string]any{"content": ev.Text}
+			if !roleSent {
+				delta["role"] = "assistant"
+				roleSent = true
+			}
+			return writeChunk(delta, nil, nil)
+		case protocol.EventToolDelta:
+			toolSeen = true
+			fn := map[string]any{}
+			if ev.ToolName != "" {
+				fn["name"] = ev.ToolName
+			}
+			if ev.ToolArguments != "" {
+				fn["arguments"] = ev.ToolArguments
+			}
+			call := map[string]any{"index": ev.ToolIndex, "function": fn}
+			if ev.ToolID != "" {
+				call["id"] = ev.ToolID
+				call["type"] = "function"
+			}
+			delta := map[string]any{"tool_calls": []any{call}}
+			if !roleSent {
+				delta["role"] = "assistant"
+				roleSent = true
+			}
+			return writeChunk(delta, nil, nil)
+		case protocol.EventUsage:
+			usage := map[string]any{
+				"prompt_tokens": ev.Usage.InputTokens,
+				"completion_tokens": ev.Usage.OutputTokens,
+				"total_tokens": ev.Usage.TotalTokens,
+				"prompt_tokens_details": map[string]any{"cached_tokens": ev.Usage.CachedTokens},
+			}
+			return writeChunk(map[string]any{}, nil, usage)
+		case protocol.EventFinish:
+			finishSeen = true
+			reason := ev.FinishReason
+			if reason == "" {
+				reason = "stop"
+			}
+			if toolSeen && reason == "stop" {
+				reason = "tool_calls"
+			}
+			return writeChunk(map[string]any{}, reason, nil)
+		case protocol.EventError:
+			code, message := qoderErrorDetails(ev.Error, http.StatusBadGateway)
+			status := http.StatusBadGateway
+			if code == "112" {
+				status = http.StatusForbidden
+			}
+			upstreamErr := classifyUpstreamError(status, code, message)
 			b, _ := json.Marshal(map[string]any{"error": map[string]any{
 				"message": upstreamErr.Message, "type": upstreamErr.Type, "code": upstreamErr.PublicCode,
 			}})
@@ -518,41 +615,21 @@ func RelayChatStream(r io.Reader, publicModel string, writeData func(string) err
 			}
 			return upstreamErr
 		}
-		if !hasBody || strings.TrimSpace(inner) == "" {
-			emptyBodies++
-			slog.Debug("qoder relay envelope has no body",
-				"status", status,
-				"keys", mapKeys(envelope),
-				"body_type", fmt.Sprintf("%T", envelope["body"]),
-				"message", firstNonEmpty(stringValue(envelope["message"]), stringValue(envelope["msg"]), stringValue(envelope["error"])),
-			)
-			return nil
-		}
-		innerFrames++
-
-		forward := inner
-		var chunk map[string]any
-		if json.Unmarshal([]byte(inner), &chunk) == nil {
-			changed := output.normalizeOpenAIChunk(chunk)
-			if publicModel != "" {
-				if _, exists := chunk["model"]; exists {
-					chunk["model"] = publicModel
-					changed = true
-				}
-			}
-			if changed {
-				if b, err := json.Marshal(chunk); err == nil {
-					forward = string(b)
-				}
-			}
-		}
-		return writeData(forward)
+		return nil
 	})
-	if err == nil && !doneSent {
-		err = writeData("[DONE]")
+	if err != nil {
+		return err
 	}
-	slog.Debug("qoder chat relay completed", "envelopes", envelopes, "inner_frames", innerFrames, "empty_bodies", emptyBodies, "done_sent", doneSent)
-	return err
+	if !finishSeen && (roleSent || toolSeen) {
+		reason := "stop"
+		if toolSeen {
+			reason = "tool_calls"
+		}
+		if err := writeChunk(map[string]any{}, reason, nil); err != nil {
+			return err
+		}
+	}
+	return writeData("[DONE]")
 }
 
 type replayReadCloser struct {

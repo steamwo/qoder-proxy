@@ -135,7 +135,7 @@ func TestRelayChatStreamNormalizesFullMessageChoiceToDelta(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 3 {
+	if len(got) != 4 {
 		t.Fatalf("frames=%d %#v", len(got), got)
 	}
 	if !strings.Contains(got[0], `"delta":{"content":"prefix","role":"assistant"}`) {

@@ -13,35 +13,35 @@ import (
 )
 
 func TestChatKeepsSessionAndRequestSetAcrossToolContinuation(t *testing.T) {
-	var bodies []map[string]any
+	type seenRequest struct {
+		sessionID    string
+		requestSetID string
+		requestID    string
+		body         map[string]any
+	}
+	var seen []seenRequest
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		encoded, err := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		plain := decodeQoderBodyForTest(t, encoded)
 		var body map[string]any
-		if err := json.Unmarshal(plain, &body); err != nil {
+		if err := json.Unmarshal(decodeQoderBodyForTest(t, raw), &body); err != nil {
 			t.Fatal(err)
 		}
-		bodies = append(bodies, body)
-		return &http.Response{
-			StatusCode: 200,
-			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-			Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
-			Request:    r,
-		}, nil
+		seen = append(seen, seenRequest{
+			sessionID: r.Header.Get("X-Session-Id"), requestSetID: r.Header.Get("X-Request-Set-Id"),
+			requestID: r.Header.Get("X-Request-Id"), body: body,
+		})
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")), Request: r}, nil
 	})}
 	client := NewClient(hc, credential.Credential{Token: "token", UserID: "u1", MachineID: "m1"})
 
 	base := protocol.Request{
-		PublicModel:     "Lite",
-		ModelID:         "lite",
-		ModelConfig:     map[string]any{"key": "lite", "max_output_tokens": 4096},
-		MaxTokens:       4096,
-		ClientSessionKey: "claude-code/session/session-123",
-		Messages:        []map[string]any{{"role": "user", "content": "analyze project"}},
-		LastUserText:    "analyze project",
+		PublicModel: "Lite", ModelID: "lite",
+		ModelConfig: map[string]any{"key": "lite", "max_output_tokens": 4096},
+		MaxTokens: 4096, ClientSessionKey: "claude-code/session/session-123",
+		Messages: []map[string]any{{"role": "user", "content": "analyze project"}}, LastUserText: "analyze project",
 	}
 	resp, err := client.Chat(context.Background(), base)
 	if err != nil {
@@ -72,23 +72,35 @@ func TestChatKeepsSessionAndRequestSetAcrossToolContinuation(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	if len(bodies) != 3 {
-		t.Fatalf("bodies=%d", len(bodies))
+	if len(seen) != 3 {
+		t.Fatalf("requests=%d", len(seen))
 	}
-	first, second, third := bodies[0], bodies[1], bodies[2]
-	if first["session_id"] != second["session_id"] {
-		t.Fatalf("tool continuation changed session: %v != %v", first["session_id"], second["session_id"])
+	first, second, third := seen[0], seen[1], seen[2]
+	if first.sessionID == "" || first.sessionID != second.sessionID || second.sessionID != third.sessionID {
+		t.Fatalf("session IDs=%q %q %q", first.sessionID, second.sessionID, third.sessionID)
 	}
-	if first["request_set_id"] != second["request_set_id"] {
-		t.Fatalf("tool continuation changed request set: %v != %v", first["request_set_id"], second["request_set_id"])
+	if first.requestSetID != second.requestSetID {
+		t.Fatalf("tool continuation changed request set: %q != %q", first.requestSetID, second.requestSetID)
 	}
-	if first["chat_record_id"] == second["chat_record_id"] {
-		t.Fatalf("distinct model calls reused chat record: %v", first["chat_record_id"])
+	if second.requestSetID == third.requestSetID {
+		t.Fatalf("new user task reused request set: %q", third.requestSetID)
 	}
-	if second["request_set_id"] == third["request_set_id"] {
-		t.Fatalf("new user task reused request set: %v", third["request_set_id"])
+	if first.requestID == second.requestID || second.requestID == third.requestID {
+		t.Fatalf("wire request IDs must be unique: %q %q %q", first.requestID, second.requestID, third.requestID)
 	}
-	if second["session_id"] != third["session_id"] {
-		t.Fatalf("new task should stay in the same client session: %v != %v", second["session_id"], third["session_id"])
+
+	input, _ := second.body["input"].([]any)
+	var sawCall, sawOutput bool
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		switch item["type"] {
+		case "function_call":
+			sawCall = item["call_id"] == "call_1" && item["name"] == "Read"
+		case "function_call_output":
+			sawOutput = item["call_id"] == "call_1" && item["output"] == "contents"
+		}
+	}
+	if !sawCall || !sawOutput {
+		t.Fatalf("Responses tool continuation not preserved: %#v", input)
 	}
 }

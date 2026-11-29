@@ -16,16 +16,7 @@ import (
 func TestChatUsesDistinctQoderSessionsAcrossRequests(t *testing.T) {
 	var sessions []string
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		b, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var body map[string]any
-		if err := json.Unmarshal(decodeQoderBodyForTest(t, b), &body); err != nil {
-			t.Fatal(err)
-		}
-		session, _ := body["session_id"].(string)
-		sessions = append(sessions, session)
+		sessions = append(sessions, r.Header.Get("X-Session-Id"))
 		return &http.Response{
 			StatusCode: 200,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -66,15 +57,7 @@ func TestChatWithQueueReusesQoderSessionAcrossRetries(t *testing.T) {
 
 	var sessions []string
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		b, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var payload map[string]any
-		if err := json.Unmarshal(decodeQoderBodyForTest(t, b), &payload); err != nil {
-			t.Fatal(err)
-		}
-		sessions = append(sessions, payload["session_id"].(string))
+		sessions = append(sessions, r.Header.Get("X-Session-Id"))
 		body := "data: " + string(successEnvelope) + "\n\n"
 		if len(sessions) == 1 {
 			body = "data: " + string(queueEnvelope) + "\n\n"
