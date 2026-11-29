@@ -31,7 +31,10 @@ func (c *Client) doResponsesAttempt(ctx context.Context, req protocol.Request, s
 		maxTokens = maxOutput
 	}
 
-	requestSetID := requestSetIDForRequest(req, sessionID)
+	normalizedReq := req
+	normalizedReq.Messages = trimMessageImages(req.Messages, maxQoderHistoryImages)
+
+	requestSetID := requestSetIDForRequest(normalizedReq, sessionID)
 	requestID, err := randomUUID()
 	if err != nil {
 		return nil, err
@@ -40,9 +43,9 @@ func (c *Client) doResponsesAttempt(ctx context.Context, req protocol.Request, s
 	if err != nil {
 		return nil, err
 	}
-	chatRecordID := stableHash("qoder-responses-record", sessionID, req.ModelID, req.Messages, req.Tools, maxTokens, req.ReasoningEffort, req.ContextWindow)
+	chatRecordID := stableHash("qoder-responses-record", sessionID, normalizedReq.ModelID, normalizedReq.Messages, normalizedReq.Tools, maxTokens, normalizedReq.ReasoningEffort, normalizedReq.ContextWindow)
 
-	body := buildResponsesBody(req, maxTokens, businessID)
+	body := buildResponsesBody(normalizedReq, maxTokens, businessID)
 	plainBody, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
