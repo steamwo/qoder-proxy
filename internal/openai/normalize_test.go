@@ -120,3 +120,31 @@ func TestNormalizeProtocolsUseModelDefault(t *testing.T) {
 		t.Fatalf("responses effort=%q err=%v", responses.ReasoningEffort, err)
 	}
 }
+
+
+func TestNormalizeResponsesDoesNotInventMissingToolCallID(t *testing.T) {
+	req := ResponsesRequest{
+		Model: "Display Model",
+		Input: json.RawMessage(`[
+			{"type":"function_call","name":"Read","arguments":"{}"},
+			{"type":"function_call_output","call_id":"","output":"contents"},
+			{"type":"message","role":"user","content":"continue"}
+		]`),
+		Tools: []map[string]any{{
+			"type": "function", "name": "Read",
+			"parameters": map[string]any{"type": "object"},
+		}},
+	}
+	got, err := NormalizeResponses(req, qoder.Model{UpstreamID: "m1", Raw: map[string]any{"key": "m1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) < 1 {
+		t.Fatalf("messages=%#v", got.Messages)
+	}
+	calls := got.Messages[0]["tool_calls"].([]any)
+	call := calls[0].(map[string]any)
+	if call["id"] != "" {
+		t.Fatalf("missing call_id must stay empty, got %#v", call["id"])
+	}
+}
