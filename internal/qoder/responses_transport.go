@@ -208,12 +208,18 @@ func responsesInput(req protocol.Request) []any {
 		})
 	}
 
+	validCallIDs := make(map[string]struct{})
+	recoverableName, canRecoverName := uniqueResponsesToolName(req.Tools)
+
 	for _, message := range req.Messages {
-		role := strings.ToLower(strings.TrimSpace(fmt.Sprint(message["role"])))
+		role := strings.ToLower(responseString(message["role"]))
 		switch role {
 		case "tool":
-			callID := strings.TrimSpace(fmt.Sprint(message["tool_call_id"]))
+			callID := responseString(message["tool_call_id"])
 			if callID == "" {
+				continue
+			}
+			if _, ok := validCallIDs[callID]; !ok {
 				continue
 			}
 			input = append(input, map[string]any{
@@ -231,18 +237,24 @@ func responsesInput(req protocol.Request) []any {
 						continue
 					}
 					fn, _ := call["function"].(map[string]any)
-					name := strings.TrimSpace(fmt.Sprint(fn["name"]))
-					callID := strings.TrimSpace(fmt.Sprint(call["id"]))
-					if name == "" || callID == "" {
+					callID := responseString(call["id"])
+					if callID == "" {
 						continue
 					}
-					args := strings.TrimSpace(fmt.Sprint(fn["arguments"]))
-					if args == "" || args == "<nil>" {
-						args = "{}"
+					name := responseString(fn["name"])
+					if name == "" && canRecoverName {
+						name = recoverableName
+					}
+					if name == "" {
+						continue
 					}
 					input = append(input, map[string]any{
-						"type": "function_call", "call_id": callID, "name": name, "arguments": args,
+						"type": "function_call",
+						"call_id": callID,
+						"name": name,
+						"arguments": responsesFunctionArguments(fn["arguments"]),
 					})
+					validCallIDs[callID] = struct{}{}
 				}
 			}
 		case "system", "developer":
@@ -259,6 +271,55 @@ func responsesInput(req protocol.Request) []any {
 		}
 	}
 	return input
+}
+
+func responseString(value any) string {
+	s, ok := value.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func responsesFunctionArguments(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "{}"
+	case string:
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return "{}"
+		}
+		return v
+	default:
+		data, err := json.Marshal(v)
+		if err != nil || len(data) == 0 {
+			return "{}"
+		}
+		return string(data)
+	}
+}
+
+func uniqueResponsesToolName(tools []any) (string, bool) {
+	name := ""
+	for _, raw := range responsesTools(tools) {
+		tool, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		candidate := responseString(tool["name"])
+		if candidate == "" {
+			continue
+		}
+		if name == "" {
+			name = candidate
+			continue
+		}
+		if candidate != name {
+			return "", false
+		}
+	}
+	return name, name != ""
 }
 
 func responsesContent(content any) any {

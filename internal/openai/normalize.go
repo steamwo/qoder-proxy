@@ -160,9 +160,6 @@ func NormalizeResponses(req ResponsesRequest, model qoder.Model) (protocol.Reque
 }
 
 func canonicalToolCallMessage(callID, name string, arguments any) map[string]any {
-	if callID == "" {
-		callID = "call_unknown"
-	}
 	return map[string]any{"role": "assistant", "content": "", "tool_calls": []any{map[string]any{
 		"id": callID, "type": "function", "function": map[string]any{"name": name, "arguments": argumentsText(arguments)},
 	}}}
