@@ -19,7 +19,7 @@ const (
 
 	LegacyClientVersion    = "1.0.0"
 	InferProtocolVersion   = "1.1.34"
-	ResponsesClientVersion = "1.1.99"
+	ResponsesClientVersion = "1.1.114"
 
 	ProductionClientID = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
 	UserAgent          = "qoder/" + InferProtocolVersion
