@@ -229,3 +229,31 @@ func TestBuildResponsesBodyKeepsValidCallWhenAnotherIsMalformed(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesHeaders(t *testing.T) {
+	h := responsesHeaders(" token ", "request-id", "session-id", "request-set-id")
+	want := map[string]string{
+		"Accept":            "text/event-stream",
+		"Content-Type":      "application/json",
+		"Authorization":     "Bearer token",
+		"Cosy-ClientType":   "5",
+		"Cosy-Version":      "1.1.114",
+		"X-Request-Id":      "request-id",
+		"X-Session-Id":      "session-id",
+		"X-Request-Set-Id":  "request-set-id",
+	}
+	for key, expected := range want {
+		if got := h.Get(key); got != expected {
+			t.Errorf("%s = %q, want %q", key, got, expected)
+		}
+	}
+}
+
+func TestResponsesHeadersOmitOptionalIDsWhenEmpty(t *testing.T) {
+	h := responsesHeaders("token", "request-id", "", "")
+	for _, key := range []string{"X-Session-Id", "X-Request-Set-Id"} {
+		if _, exists := h[key]; exists {
+			t.Errorf("%s should be omitted when empty, got %#v", key, h[key])
+		}
+	}
+}
